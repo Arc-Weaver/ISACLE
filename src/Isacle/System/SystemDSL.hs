@@ -21,6 +21,8 @@
 {-# LANGUAGE DerivingStrategies         #-}
 {-# LANGUAGE GeneralizedNewtypeDeriving #-}
 {-# LANGUAGE RecursiveDo                #-}
+{-# LANGUAGE TypeFamilies               #-}
+{-# LANGUAGE DataKinds                  #-}
 module Isacle.System.SystemDSL
     ( -- * System-building typeclass + its netlist instance
       SysDSL
@@ -35,11 +37,14 @@ module Isacle.System.SystemDSL
       --  colliding with the spec-level 'Isacle.System.BusDef.Bus'.)
       -- * Bus protocols (signalling)
     , SimpleBus(..)    -- re-exported from Isacle.System.BusArch
+    , Wishbone(..)
       -- | Attach a peripheral to a bus.  The peripheral becomes its own named
       -- sub-entity; its physical outputs are __returned__ for the caller to thread
       -- into the SoC's top-level output bundle.  The peripheral's bus protocol is
       -- part of its 'PeriphToken' type and is unified with the bus's protocol here.
     , attachPeripheral
+      -- | Nest a bus within a bus (bus-to-bus) at a base/size.
+    , attachBus
       -- * System-level operations
     , createBus
     , createHarvardCPU
@@ -65,6 +70,9 @@ module Isacle.System.SystemDSL
     , createRam
     , RomImage(..)
     , createRom
+      -- | A stalling wait-state slave (for exercising a wait-state bus).
+    , createWaitStates
+    , WaitState
       -- * Utilities
     , sigFalse
     , sigTrue
@@ -98,7 +106,8 @@ import Hdl.Class (connectSig, freshSig)
 import Isacle.System.Periph
 import Isacle.System.Bus (Bus(..), BusMaster(..))
 import Isacle.System.BusArch
-    (BusArch(..), SimpleBus(..), MasterReq(..), SlaveResp(..), BusChild)
+    (BusArch(..), SimpleBus(..), Wishbone(..), MasterReq(..), SlaveResp(..), BusChild)
+import Isacle.System.BusCap (Subsumes, Capability(..))
 import Isacle.System.HdlCircuit
     ( hdlOps, runPeriphNet, busPortIface
     , GpioPhys(..), UartPhys(..), TimerPhys(..)
@@ -108,6 +117,7 @@ import Isacle.Periph.GPIO  (gpioDef, GPIO)
 import Isacle.Periph.UART  (uartDefWithFSM, UART)
 import Isacle.Periph.Timer (timerDefWithFSM, Timer)
 import Isacle.Periph.Ramp  (rampDefWithFSM, Ramp)
+import Isacle.Periph.WaitState (waitStateDef, WaitState)
 import Isacle.ISA.Chip   (Chip(..))
 import Isacle.ISA.Backend.SynthCPU (synthHarvardCPU', CpuMemIface(..))
 import Isacle.ISA.Backend.SynthVnCPU (synthVonNeumannCPU', VnMemIface(..))
@@ -359,27 +369,28 @@ attachPeripheral base token = BusDSL $ do
         specBus = busPortIface (mqReq master) (mqWe master)
                                (mqAddr master) (mqWData master) base
         -- Spec pass in an isolated NetM (nodes discarded); only the metadata is kept.
-        (_, _, spec) = runPeriphNet hdlOps specBus (ptDef token)
+        (_, _, _, spec) = runPeriphNet hdlOps specBus (ptDef token)
         size  = case specSize spec of { 0 -> ptAddrSize token; n -> n }
         entry = PeriphEntry { peName = nm, peBase = base, peSpec = spec }
         -- The peripheral's behaviour as a sub-entity body: decode the bus port,
-        -- return its read-data signal and physical-output bundle (real emission).
-        body :: SlavePort dom dat -> NetM (Sig dom dat, a)
+        -- return its read-data + stall (the wait-state request, 0 for a peripheral
+        -- that never 'assertStall's) and physical-output bundle (real emission).
+        body :: SlavePort dom dat -> NetM ((Sig dom dat, Sig dom Bool), a)
         body sp = do
             let busP = busPortIface (spReq sp) (spWe sp) (spAddr sp) (spWData sp) base
-            (phys, rd, _) <- runPeriphDef hdlOps busP (ptDef token)
-            pure (rd, phys)
+            (phys, rd, stall, _) <- runPeriphDef hdlOps busP (ptDef token)
+            pure ((rd, stall), phys)
 
     -- Instantiate the peripheral as its own named sub-entity (e.g. "gpio0" →
     -- gpio0.vhd) with the entity tooling; the broadcast master drives its ports.
-    (rd, phys) <- lift $ instanceOf nm
-        (entity nm body :: EntityDef (SlavePort dom dat) (Sig dom dat, a))
+    ((rd, stall), phys) <- lift $ instanceOf nm
+        (entity nm body :: EntityDef (SlavePort dom dat) ((Sig dom dat, Sig dom Bool), a))
         SlavePort { spReq   = mqReq   master, spWe    = mqWe    master
                   , spAddr  = mqAddr  master, spWData = mqWData master }
 
     let slot = PeriphSlot
             { psName = nm, psBase = base, psSize = size, psSpec = spec
-            , psResp = SlaveResp { srRData = rd, srStall = sigFalse }
+            , psResp = SlaveResp { srRData = rd, srStall = stall }
             }
     put st { bdsPeriph = bdsPeriph st ++ [entry]
            , bdsSlots  = bdsSlots  st ++ [slot]
@@ -387,6 +398,42 @@ attachPeripheral base token = BusDSL $ do
     -- Return the peripheral's physical outputs — the caller threads them into the
     -- SoC's top-level output bundle (no ad-hoc top-port promotion).
     pure phys
+
+-- | Nest a whole bus as a child of another bus at @base@ (window @size@ bytes) —
+-- bus-to-bus.  The sub-bus's root request placeholders are driven from the
+-- parent's broadcast master, and its aggregated response (read data + stall)
+-- becomes a child in the parent's read/stall mux, so the sub-bus decodes its own
+-- children within @[base, base+size)@.
+--
+-- The parent protocol must be able to drive the sub-bus's protocol:
+-- @'Subsumes' ('Cap' proto) ('Cap' subproto)@ means a non-stalling parent cannot
+-- nest a stalling sub-bus (that would silently drop its stall) — a compile error,
+-- resolvable with a stall bridge.
+attachBus
+    :: forall proto subproto dom dat.
+       ( KnownDom dom, HdlType dat
+       , BusArch proto, BusArch subproto
+       , Subsumes (Cap proto) (Cap subproto) )
+    => Word32                                 -- ^ base address
+    -> Word32                                 -- ^ address window (bytes)
+    -> Bus subproto dom (Unsigned 32) dat     -- ^ the sub-bus to nest
+    -> BusDSL proto dom dat ()
+attachBus base size subBus = BusDSL $ do
+    st <- get
+    let master = bdsMaster st
+    -- Drive the sub-bus root from the parent's (broadcast) master; the sub-bus
+    -- decodes its own window internally, exactly like a leaf peripheral.
+    lift $ do
+        connectSig (mqReq   (busReq subBus)) (mqReq   master)
+        connectSig (mqWe    (busReq subBus)) (mqWe    master)
+        connectSig (mqAddr  (busReq subBus)) (mqAddr  master)
+        connectSig (mqWData (busReq subBus)) (mqWData master)
+    let spec  = PeriphSpec []                 -- a region, not register fields
+        entry = PeriphEntry { peName = busName subBus, peBase = base, peSpec = spec }
+        slot  = PeriphSlot  { psName = busName subBus, psBase = base, psSize = size
+                            , psSpec = spec, psResp = busResp subBus }
+    put st { bdsPeriph = bdsPeriph st ++ [entry]
+           , bdsSlots  = bdsSlots  st ++ [slot] }
 
 -- ---------------------------------------------------------------------------
 -- createBus
@@ -800,6 +847,24 @@ createRampImpl name tick = pure $ PeriphToken
     { ptName     = name
     , ptDef      = rampDefWithFSM tick
     , ptAddrSize = 0
+    }
+
+-- | Create a wait-state slave (a stalling peripheral): a read of its register
+-- takes @n@ wait states, then reads @n@.  The @'Cap' proto ~ ''Stalling'@
+-- constraint means it can /only/ be attached to a stalling bus (e.g. 'Wishbone');
+-- attaching it to a 'SimpleBus' is a compile error (its stall would be dropped),
+-- the leaf-level counterpart of 'attachBus's capability rule.
+createWaitStates
+    :: forall (dom :: Type) dat proto.
+       ( Cap proto ~ 'Stalling
+       , KnownDom dom, HdlType dat, Num dat, Num (Sig dom dat) )
+    => Int                          -- ^ number of wait states per access
+    -> String
+    -> SysNet (PeriphToken proto WaitState dom dat ())
+createWaitStates n name = pure $ PeriphToken
+    { ptName     = name
+    , ptDef      = waitStateDef n
+    , ptAddrSize = 1
     }
 
 -- | Create a synchronous block RAM peripheral token.

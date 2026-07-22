@@ -30,7 +30,7 @@ demo = do
 
 runPE2Tests :: IO ()
 runPE2Tests = do
-    let (_, _, PeriphSpec fields) = runIdentity (runPeriphDef nullOps nullBusIface demo)
+    let (_, _, _, PeriphSpec fields) = runIdentity (runPeriphDef nullOps nullBusIface demo)
     assert "two fields declared" (length fields == 2)
     case fields of
         [sp, st] -> do

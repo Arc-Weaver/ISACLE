@@ -16,6 +16,8 @@ module Isacle.System.Periph
     , onWrite
     , onWriteStrobe
     , onRead
+    , assertStall
+    , readSelected
       -- * Typed field + logic in one (PE2)
     , regField
     , roField
@@ -151,6 +153,10 @@ data PeriphOps (sig :: Type -> Type) (m :: Type -> Type) dat = PeriphOps
     , sigZero :: sig dat
       -- | Combinational AND of two Bool signals.
     , sigAnd  :: sig Bool -> sig Bool -> sig Bool
+      -- | Combinational OR of two Bool signals (accumulates wait-state stalls).
+    , sigOrB  :: sig Bool -> sig Bool -> sig Bool
+      -- | Constant-false Bool (the initial "not stalling" accumulator).
+    , sigFalseB :: sig Bool
       -- | Combinational mux: @sigMux sel thenSig elseSig@.
     , sigMux  :: sig Bool -> sig dat -> sig dat -> sig dat
       -- | Attach a human-readable name hint to a signal (monadic).
@@ -172,6 +178,8 @@ nullOps = PeriphOps
     , sigAddrLt   = \_ _ -> NullSig
     , sigZero     = NullSig
     , sigAnd      = \_ _ -> NullSig
+    , sigOrB      = \_ _ -> NullSig
+    , sigFalseB   = NullSig
     , sigMux      = \_ _ _ -> NullSig
     , sigHint     = \_ s  -> pure s
     , sigReinterp = \_ -> NullSig
@@ -225,6 +233,7 @@ data PeriphEnv sig m dat = PeriphEnv
 data PeriphAccum sig dat = PeriphAccum
     { paFields :: [FieldSpec]
     , paRdData :: sig dat
+    , paStall  :: sig Bool   -- ^ accumulated wait-state request (OR of 'assertStall's)
     }
 
 -- | Peripheral description monad — a transformer over the backend monad @m@.
@@ -250,12 +259,13 @@ runPeriphDef
     => PeriphOps sig m dat
     -> BusIface sig dat
     -> PeriphDef p sig m dat a
-    -> m (a, sig dat, PeriphSpec)
+    -> m (a, sig dat, sig Bool, PeriphSpec)
 runPeriphDef ops bus def = do
     let env     = PeriphEnv { peOps = ops, peBus = bus }
-        initAcc = PeriphAccum { paFields = [], paRdData = sigZero ops }
+        initAcc = PeriphAccum { paFields = [], paRdData = sigZero ops
+                              , paStall = sigFalseB ops }
     (a, acc) <- runStateT (runReaderT (unPeriphDef def) env) initAcc
-    pure (a, paRdData acc, PeriphSpec (paFields acc))
+    pure (a, paRdData acc, paStall acc, PeriphSpec (paFields acc))
 
 -- ---------------------------------------------------------------------------
 -- Signal-level circuit operations
@@ -300,6 +310,25 @@ onRead off sig = PeriphDef $ do
     lift $ modify $ \acc ->
         let prev = paRdData acc
         in acc { paRdData = sigMux ops (biRdEqAddr bus off) sig prev }
+
+-- | Assert a wait state: while @cond@ is high the peripheral holds the bus
+-- transaction (its 'srStall' rises), and a stalling-capable master must wait.
+-- Multiple 'assertStall's OR together.  Using it makes the peripheral a
+-- /stalling/ slave — it can only be reached through a stalling bus (e.g.
+-- 'Wishbone'); a 'SimpleBus' would drop the stall (a compile error at the
+-- connection, via the bus's capability).
+assertStall :: Monad m => sig Bool -> PeriphDef p sig m dat ()
+assertStall cond = PeriphDef $ do
+    PeriphEnv { peOps = ops } <- ask
+    lift $ modify $ \acc -> acc { paStall = sigOrB ops cond (paStall acc) }
+
+-- | True on cycles a read of byte offset @off@ is targeting this peripheral —
+-- the companion to 'assertStall' for a wait-state slave (stall while an access is
+-- in flight and not yet complete).
+readSelected :: Monad m => Word32 -> PeriphDef p sig m dat (sig Bool)
+readSelected off = PeriphDef $ do
+    PeriphEnv { peBus = bus } <- ask
+    pure (biRdEqAddr bus off)
 
 -- | PE2: declare a /typed/ read-write register AND wire its write register and
 -- read-back mux in one call. The field's name, byte offset, width and
