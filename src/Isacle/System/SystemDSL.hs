@@ -53,8 +53,11 @@ module Isacle.System.SystemDSL
     , createBus
       -- | Instantiate an externally-authored (hand-written) HDL entity as a black
       -- box: field names of the @Named@ input/output bundles are the entity's port
-      -- names; clock/reset for the signals' domain are wired in automatically.
+      -- names.  'externEntity' is the single-clock convenience; 'externEntityWith'
+      -- takes explicit clock/reset port→domain mappings for multi-clock blocks or
+      -- non-standard clock/reset port names.
     , externEntity
+    , externEntityWith
       -- | Wishbone slave/master port bundles (re-exported from "Isacle.System.Wishbone").
     , WbSlaveIn(..)
     , WbSlaveOut(..)
@@ -521,29 +524,54 @@ connectWbSlaveOut sink real = SysNet $ lift $ do
 --     return (tx', port')
 -- @
 -- | Instantiate an externally-authored (hand-written or vendor) HDL entity as a
--- black box.  Nothing is generated for its body — the emitter references it by
--- name and the caller supplies the matching @.vhd@ at analysis time.
+-- black box, with __explicit clock/reset wiring__.  Nothing is generated for its
+-- body — the emitter references it by name and the caller supplies the matching
+-- @.vhd@ at analysis time.
 --
--- The @Named@ bundles @i@/@o@ describe the entity's ports: each record field's
--- name is the exact VHDL port name, and its 'Sig' type fixes the width.  The
--- clock/reset of the signals' domain are wired in automatically (suitable for a
--- synchronous block such as a Wishbone slave).  Every signal is handled the same
--- way — bus wires, GPIO pins, interrupt lines — so a general block with I/O
--- beyond the bus is instantiated by the one primitive; attaching its bus port to
--- a bus is a separate step ('attachSlave').
+-- The @Named@ bundles @i@/@o@ describe the data ports: each record field's name
+-- is the exact VHDL port name, its 'Sig' type fixes the width.  @clocks@ and
+-- @resets@ map the block's clock/reset __ports__ to the domains that drive them —
+-- one entry per port, so a multi-clock block (e.g. a CDC FIFO with @wr_clk@ /
+-- @rd_clk@) or third-party IP with non-standard port names (@clk@, @rst_n@, …) is
+-- wired precisely.  Get a 'DomId' from a domain's 'KnownDom' instance via
+-- @'domId' ('Proxy' \@MyDom)@.
+externEntityWith
+    :: forall i o. (Named i, Named o)
+    => String              -- ^ entity name (also the instance label and @work@ entity)
+    -> [(String, DomId)]   -- ^ clock ports: (block port name, driving domain)
+    -> [(String, DomId)]   -- ^ reset ports: (block port name, driving domain)
+    -> i                   -- ^ input port bundle
+    -> SysNet o            -- ^ output port bundle
+externEntityWith name clocks resets inp = SysNet $ lift $ do
+    inWires <- toWireIds inp
+    let inPorts  = zip (portNames (Proxy @i)) inWires
+        outSpecs = zip (portNames (Proxy @o)) (map portWidth (portSpecs (Proxy @o)))
+    outWires <- externInst name "work" name clocks resets inPorts outSpecs
+    pure (fromWireIds outWires)
+
+-- | Instantiate an externally-authored HDL entity as a black box — the
+-- single-clock convenience over 'externEntityWith'.
+--
+-- Every signal is handled the same way (bus wires, GPIO pins, interrupt lines);
+-- attaching a bus port to a bus is a separate step ('attachSlave').  The block is
+-- assumed to be clocked by the /one/ domain shared by all its port signals, with
+-- its clock port named after that domain ('domName', e.g. @dom10mhz@) and its
+-- reset named 'domResetName' (e.g. @rst@) — the same convention our generated
+-- entities use.  If the ports span more than one domain this raises an error
+-- directing you to 'externEntityWith'; use that for multi-clock blocks or blocks
+-- whose clock/reset ports have different names.
 externEntity
     :: forall i o. (Named i, Named o)
     => String     -- ^ entity name (used as the instance label and the @work@ entity)
     -> i          -- ^ input port bundle — field names are the entity's input ports
     -> SysNet o   -- ^ output port bundle — field names are the entity's output ports
-externEntity name inp = SysNet $ lift $ do
-    inWires <- toWireIds inp
-    let inPorts  = zip (portNames (Proxy @i)) inWires
-        oSpecs   = portSpecs (Proxy @o)
-        outSpecs = zip (portNames (Proxy @o)) (map portWidth oSpecs)
-        doms     = nub (map portDom (portSpecs (Proxy @i)) ++ map portDom oSpecs)
-    outWires <- externInst name "work" name doms inPorts outSpecs
-    pure (fromWireIds outWires)
+externEntity name inp =
+    case nub (map portDom (portSpecs (Proxy @i) ++ portSpecs (Proxy @o))) of
+        [d] -> externEntityWith name [(domName d, d)] [(domResetName d, d)] inp
+        []  -> externEntityWith name [] [] inp
+        ds  -> error $ "externEntity: " ++ name ++ " has ports in multiple clock "
+                    ++ "domains (" ++ show (map domName ds) ++ "); use externEntityWith "
+                    ++ "to map each clock/reset port to its domain."
 
 createBusImpl
     :: forall proto dom dat a.

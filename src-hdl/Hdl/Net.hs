@@ -11,6 +11,7 @@ module Hdl.Net
     , EntityRef(..)
     , localEntityName
     , externRefDoms
+    , externRefClockPorts
       -- * Netlist IR
     , NetNode(..)
     , PrimOp(..)
@@ -85,25 +86,40 @@ data DomId = DomId
 -- must reference without attempting to look it up in the design.
 data EntityRef
     = LocalEntity  String                 -- ^ entity in the "work" library
-    | ExternEntity String String [DomId]  -- ^ library, entity, clock domains it is clocked by
-      -- ^ 'ExternEntity' refers to a pre-compiled vendor or hand-written entity
+    | ExternEntity String String [(String, DomId)] [(String, DomId)]
+      -- ^ library, entity, __clock__ port connections, __reset__ port connections.
+      --
+      -- 'ExternEntity' refers to a pre-compiled vendor or hand-written entity
       -- (e.g. a Xilinx UNISIM primitive, or a hand-authored Wishbone slave) that
-      -- the emitter references without looking it up in the design.  The carried
-      -- '[DomId]' names the clock domains whose @clk@/@reset@ the parent must wire
-      -- into the instance (empty for a purely combinational block).
+      -- the emitter references without looking it up in the design.  Unlike a
+      -- local entity — whose clock/reset ports are discovered from the design and
+      -- are named after the domain — a black box's clock/reset ports have
+      -- caller-chosen names and may span several domains, so each is mapped
+      -- explicitly: @(blockPortName, drivingDomain)@.  A clock port is wired to
+      -- the domain's 'domName', a reset port to its 'domResetName'.  Both lists
+      -- are empty for a purely combinational block.
     deriving (Show, Eq)
 
 -- | The string name used as the 'Design' map key (local entities only).
 localEntityName :: EntityRef -> Maybe String
-localEntityName (LocalEntity n)      = Just n
-localEntityName (ExternEntity _ _ _) = Nothing
+localEntityName (LocalEntity n)          = Just n
+localEntityName (ExternEntity _ _ _ _)   = Nothing
 
 -- | The clock domains a parent must route into an instance of this entity.  For a
 -- local entity these are discovered from the design; for an extern black box they
--- are the domains recorded on the reference.
+-- are the domains named by its clock/reset port mappings.
 externRefDoms :: EntityRef -> [DomId]
-externRefDoms (ExternEntity _ _ ds) = ds
-externRefDoms (LocalEntity _)       = []
+externRefDoms (ExternEntity _ _ cks rsts) = map snd cks ++ map snd rsts
+externRefDoms (LocalEntity _)             = []
+
+-- | The concrete @(blockPort, topSignalName)@ clock/reset connections for an
+-- extern instance's port map: clock ports resolve to 'domName', resets to
+-- 'domResetName'.  Empty for a local entity (handled by domain discovery).
+externRefClockPorts :: EntityRef -> [(String, String)]
+externRefClockPorts (ExternEntity _ _ cks rsts) =
+    [ (p, domName d)      | (p, d) <- cks ]
+ ++ [ (p, domResetName d) | (p, d) <- rsts ]
+externRefClockPorts (LocalEntity _) = []
 
 -- ---------------------------------------------------------------------------
 -- Primitive operations
@@ -443,17 +459,20 @@ inBlock instName entityName inWireIds body = NetM $ do
 -- references it by name and the caller supplies the matching @.vhd@ at analysis
 -- time.  Input ports are given as @(portName, drivingWire)@; output ports as
 -- @(portName, width)@, for which fresh parent wires are allocated and returned in
--- order.  @doms@ are the clock domains whose @clk@/@reset@ the parent wires in.
+-- order.  @clocks@/@resets@ map the block's clock/reset __ports__ to the domains
+-- that drive them — one entry per port, so a multi-clock block is expressed
+-- directly and each port keeps its own (caller-chosen) name.
 externInst :: String                 -- ^ instance label
            -> String                 -- ^ library name (usually "work")
            -> String                 -- ^ entity name
-           -> [DomId]                 -- ^ clock domains to wire (clk/reset)
+           -> [(String, DomId)]       -- ^ clock ports: (block port, driving domain)
+           -> [(String, DomId)]       -- ^ reset ports: (block port, driving domain)
            -> [(String, WireId)]      -- ^ input port map (name, driving wire)
            -> [(String, Int)]         -- ^ output ports (name, width)
            -> NetM [WireId]           -- ^ fresh wires for the outputs, in order
-externInst instName lib entName doms inPorts outSpecs = do
+externInst instName lib entName clocks resets inPorts outSpecs = do
     outTriples <- forM outSpecs $ \(pn, w) -> do
         wid <- freshWire
         return (pn, wid, w)
-    emit $ NSubInst instName (ExternEntity lib entName doms) inPorts outTriples
+    emit $ NSubInst instName (ExternEntity lib entName clocks resets) inPorts outTriples
     return [ w | (_, w, _) <- outTriples ]

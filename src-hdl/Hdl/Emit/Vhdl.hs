@@ -976,12 +976,18 @@ toStmt' _     nm ns render _ (NComb out op ins) =
     in [ "  " ++ lookupWire nm out ++ " <= " ++ stmt ++ ";" ]
 toStmt' design nm _  _ _ (NSubInst instNm entRef inPorts outPorts) =
     let (libName, entName) = case entRef of
-            LocalEntity  e     -> ("work", e)
-            ExternEntity l e _ -> (l, e)
-        childDoms = case localEntityName entRef >>= (`Map.lookup` design) of
-            Just child -> allClockDomains design child
-            Nothing    -> externRefDoms entRef   -- extern black box: its declared domains
-        clkPorts  = [ (domName d,      domName d)      | d <- childDoms ]
+            LocalEntity  e         -> ("work", e)
+            ExternEntity l e _ _   -> (l, e)
+        -- A local entity's clock/reset ports are named after its domain (discovered
+        -- from the design); an extern black box carries explicit port→signal
+        -- mappings (multi-clock, caller-chosen names).
+        clkPorts  = case entRef of
+            ExternEntity{} -> externRefClockPorts entRef
+            LocalEntity _  ->
+                let childDoms = case localEntityName entRef >>= (`Map.lookup` design) of
+                        Just child -> allClockDomains design child
+                        Nothing    -> []
+                in  [ (domName d,      domName d)      | d <- childDoms ]
                  ++ [ (domResetName d, domResetName d)  | d <- childDoms ]
         allPorts  = clkPorts
                  ++ [ (pn, lookupWire nm w)  | (pn, w)    <- inPorts  ]
