@@ -20,6 +20,7 @@ module Isacle.System.BusArch
     , MasterReq(..)
     , SlaveResp(..)
     , BusChild
+    , inWindow
     ) where
 
 import Prelude

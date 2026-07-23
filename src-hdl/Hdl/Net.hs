@@ -10,6 +10,7 @@ module Hdl.Net
       -- * Entity reference (local or vendor library)
     , EntityRef(..)
     , localEntityName
+    , externRefDoms
       -- * Netlist IR
     , NetNode(..)
     , PrimOp(..)
@@ -38,6 +39,7 @@ module Hdl.Net
     , emit
     , defer
     , inBlock
+    , externInst
     ) where
 
 import Prelude
@@ -82,14 +84,26 @@ data DomId = DomId
 -- vendor or library entity (e.g. a Xilinx UNISIM primitive) that the emitter
 -- must reference without attempting to look it up in the design.
 data EntityRef
-    = LocalEntity  String          -- ^ entity in the "work" library
-    | ExternEntity String String   -- ^ library name, entity name
-    deriving (Show, Eq, Ord)
+    = LocalEntity  String                 -- ^ entity in the "work" library
+    | ExternEntity String String [DomId]  -- ^ library, entity, clock domains it is clocked by
+      -- ^ 'ExternEntity' refers to a pre-compiled vendor or hand-written entity
+      -- (e.g. a Xilinx UNISIM primitive, or a hand-authored Wishbone slave) that
+      -- the emitter references without looking it up in the design.  The carried
+      -- '[DomId]' names the clock domains whose @clk@/@reset@ the parent must wire
+      -- into the instance (empty for a purely combinational block).
+    deriving (Show, Eq)
 
 -- | The string name used as the 'Design' map key (local entities only).
 localEntityName :: EntityRef -> Maybe String
-localEntityName (LocalEntity n)    = Just n
-localEntityName (ExternEntity _ _) = Nothing
+localEntityName (LocalEntity n)      = Just n
+localEntityName (ExternEntity _ _ _) = Nothing
+
+-- | The clock domains a parent must route into an instance of this entity.  For a
+-- local entity these are discovered from the design; for an extern black box they
+-- are the domains recorded on the reference.
+externRefDoms :: EntityRef -> [DomId]
+externRefDoms (ExternEntity _ _ ds) = ds
+externRefDoms (LocalEntity _)       = []
 
 -- ---------------------------------------------------------------------------
 -- Primitive operations
@@ -423,3 +437,23 @@ inBlock instName entityName inWireIds body = NetM $ do
         , netDesign = design'
         }
     return (bodyResult, outPorts)
+
+-- | Instantiate an /external/ (pre-compiled or hand-authored) entity as a black
+-- box: no body is elaborated and nothing is added to the design map — the emitter
+-- references it by name and the caller supplies the matching @.vhd@ at analysis
+-- time.  Input ports are given as @(portName, drivingWire)@; output ports as
+-- @(portName, width)@, for which fresh parent wires are allocated and returned in
+-- order.  @doms@ are the clock domains whose @clk@/@reset@ the parent wires in.
+externInst :: String                 -- ^ instance label
+           -> String                 -- ^ library name (usually "work")
+           -> String                 -- ^ entity name
+           -> [DomId]                 -- ^ clock domains to wire (clk/reset)
+           -> [(String, WireId)]      -- ^ input port map (name, driving wire)
+           -> [(String, Int)]         -- ^ output ports (name, width)
+           -> NetM [WireId]           -- ^ fresh wires for the outputs, in order
+externInst instName lib entName doms inPorts outSpecs = do
+    outTriples <- forM outSpecs $ \(pn, w) -> do
+        wid <- freshWire
+        return (pn, wid, w)
+    emit $ NSubInst instName (ExternEntity lib entName doms) inPorts outTriples
+    return [ w | (_, w, _) <- outTriples ]

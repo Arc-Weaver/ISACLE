@@ -142,6 +142,7 @@ library
     Isacle.System.Rom
     Isacle.System.BusCap
     Isacle.System.BusDef
+    Isacle.System.Wishbone
     Isacle.System.Generate
     Isacle.System.HdlCircuit
     Isacle.Layout

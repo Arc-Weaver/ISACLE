@@ -45,8 +45,20 @@ module Isacle.System.SystemDSL
     , attachPeripheral
       -- | Nest a bus within a bus (bus-to-bus) at a base/size.
     , attachBus
+      -- | Attach a raw Wishbone slave port (e.g. from a hand-written block) to a
+      -- stalling bus; returns the master-side drive + a response sink.
+    , attachSlave
+    , connectWbSlaveOut
       -- * System-level operations
     , createBus
+      -- | Instantiate an externally-authored (hand-written) HDL entity as a black
+      -- box: field names of the @Named@ input/output bundles are the entity's port
+      -- names; clock/reset for the signals' domain are wired in automatically.
+    , externEntity
+      -- | Wishbone slave/master port bundles (re-exported from "Isacle.System.Wishbone").
+    , WbSlaveIn(..)
+    , WbSlaveOut(..)
+    , WbMasterOut(..)
     , createHarvardCPU
     , createL1Cache
     , createCachedCPU
@@ -87,6 +99,7 @@ import Data.Kind (Type)
 import Data.Word (Word32, Word8)
 import Control.Monad (forM)
 import Control.Monad.Fix (MonadFix)
+import Data.List (nub)
 import Control.Monad.Trans.State.Strict
 import Control.Monad.Trans.Class (lift)
 import qualified Data.Map.Strict as Map
@@ -106,7 +119,8 @@ import Hdl.Class (connectSig, freshSig)
 import Isacle.System.Periph
 import Isacle.System.Bus (Bus(..), BusMaster(..))
 import Isacle.System.BusArch
-    (BusArch(..), SimpleBus(..), Wishbone(..), MasterReq(..), SlaveResp(..), BusChild)
+    (BusArch(..), SimpleBus(..), Wishbone(..), MasterReq(..), SlaveResp(..), BusChild, inWindow)
+import Isacle.System.Wishbone (WbSlaveIn(..), WbSlaveOut(..), WbMasterOut(..))
 import Isacle.System.BusCap (Subsumes, Capability(..))
 import Isacle.System.HdlCircuit
     ( hdlOps, runPeriphNet, busPortIface
@@ -435,6 +449,60 @@ attachBus base size subBus = BusDSL $ do
     put st { bdsPeriph = bdsPeriph st ++ [entry]
            , bdsSlots  = bdsSlots  st ++ [slot] }
 
+-- | Attach a raw __Wishbone slave port__ to a (stalling) bus at @[base, base+size)@.
+--
+-- Bus-facet only, source-agnostic: 'attachSlave' allocates the slave-response
+-- wires the interconnect reads and returns them as a __sink__ ('WbSlaveOut') for
+-- the caller to drive from any actual slave — a hand-written block instantiated
+-- with 'externEntity', a generated peripheral, or inline logic — via
+-- 'connectWbSlaveOut'.  It also returns the master-side drive ('WbMasterOut':
+-- @cyc@/@stb@/@we@/@adr@/@dat@) to feed that slave's inputs.  Because it owns the
+-- placeholder there is no cyclic dependency and no @mdo@ is needed.
+--
+-- Classic Wishbone handshake: @cyc@ tracks the bus request, @stb@ additionally
+-- gates on this slave's address window, and the transfer completes when the slave
+-- raises @wb_ack_o@ — surfaced to the interconnect as @srStall = not ack@, so the
+-- master holds until the slave acknowledges.  Requires a stall-capable bus
+-- (@'Cap' proto ~ ''Stalling'@) since a slave may insert wait states.
+attachSlave
+    :: forall proto dom dat.
+       ( KnownDom dom, HdlType dat, BusArch proto, Cap proto ~ 'Stalling )
+    => String                                    -- ^ instance name (memory-map label)
+    -> Word32                                    -- ^ base address
+    -> Word32                                    -- ^ address window (bytes)
+    -> BusDSL proto dom dat
+         ( WbMasterOut dom (Unsigned 32) dat     -- ^ drive to feed the slave inputs
+         , WbSlaveOut  dom dat )                 -- ^ response sink to connect the slave outputs
+attachSlave nm base size = BusDSL $ do
+    st <- get
+    let master = bdsMaster st
+        sel    = inWindow (mqAddr master) (fromIntegral base) (fromIntegral size)
+    -- The response wires the interconnect reads; the caller drives them from the
+    -- real slave (see 'connectWbSlaveOut').  Fresh placeholders, like the bus root.
+    sink <- lift $ WbSlaveOut <$> freshSig <*> freshSig
+    let resp   = SlaveResp { srRData = wb_dat_o sink
+                           , srStall = sigNot (wb_ack_o sink) }
+        spec   = PeriphSpec []
+        entry  = PeriphEntry { peName = nm, peBase = base, peSpec = spec }
+        slot   = PeriphSlot  { psName = nm, psBase = base, psSize = size
+                             , psSpec = spec, psResp = resp }
+    put st { bdsPeriph = bdsPeriph st ++ [entry]
+           , bdsSlots  = bdsSlots  st ++ [slot] }
+    pure ( WbMasterOut { wbmCyc = mqReq master
+                       , wbmStb = mqReq master .&&. sel
+                       , wbmWe  = mqWe master
+                       , wbmAdr = mqAddr master
+                       , wbmDat = mqWData master }
+         , sink )
+
+-- | Drive an 'attachSlave' response sink from an actual slave's outputs (e.g. a
+-- block returned by 'externEntity').  @connectWbSlaveOut sink real@ wires the
+-- interconnect's placeholder to the slave's @wb_dat_o@/@wb_ack_o@.
+connectWbSlaveOut :: WbSlaveOut dom dat -> WbSlaveOut dom dat -> SysNet ()
+connectWbSlaveOut sink real = SysNet $ lift $ do
+    connectSig (wb_dat_o sink) (wb_dat_o real)
+    connectSig (wb_ack_o sink) (wb_ack_o real)
+
 -- ---------------------------------------------------------------------------
 -- createBus
 -- ---------------------------------------------------------------------------
@@ -452,6 +520,31 @@ attachBus base size subBus = BusDSL $ do
 --     port' <- attachPeripheral 0x300 gpioTok
 --     return (tx', port')
 -- @
+-- | Instantiate an externally-authored (hand-written or vendor) HDL entity as a
+-- black box.  Nothing is generated for its body — the emitter references it by
+-- name and the caller supplies the matching @.vhd@ at analysis time.
+--
+-- The @Named@ bundles @i@/@o@ describe the entity's ports: each record field's
+-- name is the exact VHDL port name, and its 'Sig' type fixes the width.  The
+-- clock/reset of the signals' domain are wired in automatically (suitable for a
+-- synchronous block such as a Wishbone slave).  Every signal is handled the same
+-- way — bus wires, GPIO pins, interrupt lines — so a general block with I/O
+-- beyond the bus is instantiated by the one primitive; attaching its bus port to
+-- a bus is a separate step ('attachSlave').
+externEntity
+    :: forall i o. (Named i, Named o)
+    => String     -- ^ entity name (used as the instance label and the @work@ entity)
+    -> i          -- ^ input port bundle — field names are the entity's input ports
+    -> SysNet o   -- ^ output port bundle — field names are the entity's output ports
+externEntity name inp = SysNet $ lift $ do
+    inWires <- toWireIds inp
+    let inPorts  = zip (portNames (Proxy @i)) inWires
+        oSpecs   = portSpecs (Proxy @o)
+        outSpecs = zip (portNames (Proxy @o)) (map portWidth oSpecs)
+        doms     = nub (map portDom (portSpecs (Proxy @i)) ++ map portDom oSpecs)
+    outWires <- externInst name "work" name doms inPorts outSpecs
+    pure (fromWireIds outWires)
+
 createBusImpl
     :: forall proto dom dat a.
        (BusArch proto, KnownDom dom, HdlType dat, Num dat, Num (Sig dom dat))

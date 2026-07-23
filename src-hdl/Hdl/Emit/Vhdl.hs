@@ -246,8 +246,8 @@ allClockDomains design nodes = nub (directClocks ++ subClocks)
                 ++ [ nrfDom n | n@NRegFile{} <- nodes ]
     subClocks    = concatMap lookupChild [ entRef | NSubInst _ entRef _ _ <- nodes ]
     lookupChild entRef = case localEntityName entRef >>= (`Map.lookup` design) of
-        Nothing    -> []
         Just child -> allClockDomains design child
+        Nothing    -> externRefDoms entRef   -- extern black box: its declared domains
 
 -- ---------------------------------------------------------------------------
 -- Common subexpression elimination
@@ -976,11 +976,11 @@ toStmt' _     nm ns render _ (NComb out op ins) =
     in [ "  " ++ lookupWire nm out ++ " <= " ++ stmt ++ ";" ]
 toStmt' design nm _  _ _ (NSubInst instNm entRef inPorts outPorts) =
     let (libName, entName) = case entRef of
-            LocalEntity  e   -> ("work", e)
-            ExternEntity l e -> (l, e)
+            LocalEntity  e     -> ("work", e)
+            ExternEntity l e _ -> (l, e)
         childDoms = case localEntityName entRef >>= (`Map.lookup` design) of
-            Nothing    -> []
             Just child -> allClockDomains design child
+            Nothing    -> externRefDoms entRef   -- extern black box: its declared domains
         clkPorts  = [ (domName d,      domName d)      | d <- childDoms ]
                  ++ [ (domResetName d, domResetName d)  | d <- childDoms ]
         allPorts  = clkPorts
