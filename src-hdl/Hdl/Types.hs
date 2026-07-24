@@ -39,6 +39,10 @@ module Hdl.Types
     , Named(..)
     , Port(..)
     , PortSpec(..)
+    , PortKind(..)
+    , dataPort
+    , Clock(..)
+    , Reset(..)
       -- * Generic derivation support (satisfy derived-instance constraints)
     , PortLayout(..)
       -- * Generic HdlType derivation (records → packed value, Width = Σ fields)
@@ -414,11 +418,22 @@ updateField fld val rec =
 -- Port bundle typeclass
 -- ---------------------------------------------------------------------------
 
+-- | What role a port plays.  Most ports carry data ('PortData'); a 'PortClock'
+-- or 'PortReset' port instead binds to its domain's clock/reset signal and has no
+-- data wire (see 'Clock' / 'Reset').
+data PortKind = PortData | PortClock | PortReset
+    deriving (Show, Eq)
+
 data PortSpec = PortSpec
     { portName  :: String
     , portWidth :: Int
     , portDom   :: DomId
+    , portKind  :: PortKind
     } deriving (Show, Eq)
+
+-- | A data 'PortSpec' (the common case): @'portKind' = 'PortData'@.
+dataPort :: String -> Int -> DomId -> PortSpec
+dataPort nm w dom = PortSpec { portName = nm, portWidth = w, portDom = dom, portKind = PortData }
 
 -- | Types that describe a bundle of HDL ports.
 -- 'portCount' and 'portSpecs' describe structure; 'toWireIds'/'fromWireIds'
@@ -476,6 +491,39 @@ instance (KnownSymbol name, Named a) => Named (Port name a) where
                            | p <- portSpecs (Proxy @a) ]
     toWireIds   (Port a) = toWireIds a
     fromWireIds ws       = Port (fromWireIds ws)
+
+-- | A __clock__ port in domain @dom@ — a 'Named' port that binds to that domain's
+-- clock signal ('domName') rather than carrying data.  Use it as a field in a
+-- port bundle (name from the field, or from a 'Port' wrapper):
+--
+-- @
+-- data FifoIn = FifoIn
+--   { wr_clk :: 'Clock' DomA          -- binds to DomA's clock
+--   , rd_clk :: 'Clock' DomB
+--   , wdata  :: 'Hdl.Sig.Sig' DomA ('Unsigned' 8)
+--   } deriving ('GHC.Generics.Generic', 'Named')
+-- @
+--
+-- It is a phantom marker (no signal value) and contributes a 'PortSpec' with
+-- 'portKind' = 'PortClock' but /zero/ data wires, so an instantiator wires it to
+-- the domain clock instead of a data net.
+data Clock (dom :: k) = Clock
+
+-- | A __reset__ port in domain @dom@ — binds to that domain's reset ('domResetName').
+-- The reset analogue of 'Clock'; 'portKind' = 'PortReset', zero data wires.
+data Reset (dom :: k) = Reset
+
+instance KnownDom dom => Named (Clock dom) where
+    portCount _   = 0
+    portSpecs _   = [ (dataPort "clk" 1 (domId (Proxy @dom))) { portKind = PortClock } ]
+    toWireIds _   = pure []
+    fromWireIds _ = Clock
+
+instance KnownDom dom => Named (Reset dom) where
+    portCount _   = 0
+    portSpecs _   = [ (dataPort "rst" 1 (domId (Proxy @dom))) { portKind = PortReset } ]
+    toWireIds _   = pure []
+    fromWireIds _ = Reset
 
 -- (The concrete @instance Named (Sig dom a)@ lives in "Hdl.Sig".)
 
@@ -613,7 +661,7 @@ instance (SumLayout f, SumLayout g) => PortLayout (f :+: g) where
             dom  = case flds of
                      (s : _) -> portDom s
                      []      -> error "PortLayout (:+:): sum type has no Sig fields"
-        in PortSpec { portName = "tag", portWidth = w, portDom = dom } : flds
+        in dataPort "tag" w dom : flds
     layoutEncode x = do
         let n = sumNumCons @f + sumNumCons @g
             w = tagWidth n

@@ -29,11 +29,16 @@ import Prelude (Bool)
 import GHC.Generics (Generic)
 
 import Hdl.Sig    (Sig, HdlType, KnownDom)
-import Hdl.Types  (Named)
+import Hdl.Types  (Named, Clock, Reset)
 
--- | Signals a Wishbone master drives __into__ a slave (slave inputs).
+-- | Signals a Wishbone master drives __into__ a slave (slave inputs), including
+-- the slave's clock and reset — a Wishbone slave is synchronous, so its clock and
+-- reset are part of the port contract.  'Clock'/'Reset' fields bind to domain
+-- @dom@'s clock/reset; the remaining fields are data.
 data WbSlaveIn dom addr dat = WbSlaveIn
-    { wb_cyc_i :: Sig dom Bool   -- ^ bus cycle in progress
+    { wb_clk_i :: Clock dom      -- ^ slave clock (binds to @dom@'s clock)
+    , wb_rst_i :: Reset dom      -- ^ slave reset (binds to @dom@'s reset)
+    , wb_cyc_i :: Sig dom Bool   -- ^ bus cycle in progress
     , wb_stb_i :: Sig dom Bool   -- ^ this slave is strobed (address-selected)
     , wb_we_i  :: Sig dom Bool   -- ^ 1 = write, 0 = read
     , wb_adr_i :: Sig dom addr   -- ^ transaction address
