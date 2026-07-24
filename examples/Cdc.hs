@@ -21,7 +21,8 @@ import Hdl.Prim (Unsigned)
 import Hdl.Types (Named)
 import Hdl.Entity (elaborateTop)
 import Hdl.Emit.Vhdl (emitVhdlDesignFiles)
-import Hdl.Cdc (syncFF, pulseSync, syncWord)
+import Hdl.Cdc (syncFF, pulseSync, syncEnabled)
+import Hdl.Enabled (Enabled(..), enabled)
 
 data Fast
 instance KnownDom Fast where domId _ = DomId "clk_fast" 100000000 Rising ActiveHigh "rst_fast"
@@ -45,11 +46,12 @@ data CdcOut = CdcOut
 
 body :: CdcIn -> NetM (CdcOut, ())
 body CdcIn{ lvl_in = l, pulse_in = p, word_in = w, word_en = we } = do
-    lo <- syncFF l                          -- Fast -> Slow level (2-FF)
-    po <- pulseSync p                        -- Fast -> Slow pulse (toggle + edge)
-    (rdy, wo, wv) <- syncWord w we           -- Fast -> Slow word (req/ack handshake)
+    lo <- syncFF l                              -- Fast -> Slow level (2-FF)
+    po <- pulseSync p                            -- Fast -> Slow pulse (toggle + edge)
+    (rdy, wOut) <- syncEnabled (enabled we w)    -- Fast -> Slow Enabled word (handshake)
     pure (CdcOut { lvl_out = lo, pulse_out = po
-                 , word_out = wo, word_valid = wv, word_ready = rdy }, ())
+                 , word_out = enData wOut, word_valid = enValid wOut
+                 , word_ready = rdy }, ())
 
 main :: IO ()
 main = do

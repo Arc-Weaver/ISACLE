@@ -19,12 +19,14 @@ module Hdl.Cdc
     , syncFFn
     , pulseSync
     , syncWord
+    , syncEnabled
     ) where
 
 import Prelude (Bool(..), Int, Num, max, subtract, (<=), otherwise, (>>=), pure)
 
-import Hdl.Types (KnownDom, HdlType, sigBwXor, sigNot, (.&&.), (.||.))
-import Hdl.Monad (Hdl(..))
+import Hdl.Types   (KnownDom, HdlType, sigBwXor, sigNot, (.&&.), (.||.))
+import Hdl.Monad   (Hdl(..))
+import Hdl.Enabled (Enabled(..))
 
 -- | An @n@-flop bit synchroniser: bring a one-bit /level/ from domain @d1@ into
 -- domain @d2@ through a chain of @n@ (minimum 1, typically 2) registers clocked in
@@ -105,3 +107,16 @@ syncWord dataIn en = do
         validOut <- register False reqRise
         ackD2    <- register False reqD2                       -- ack follows req (4-phase)
     pure (ready, outReg, validOut)
+
+-- | Cross an 'Enabled' signal between clock domains — the 'syncWord' handshake in
+-- 'Enabled' terms.  The source strobe ('enValid') hands the word off (when
+-- @ready@); the destination sees it as an 'Enabled' whose 'enValid' is the
+-- one-cycle delivery pulse.
+syncEnabled
+    :: forall s m d1 d2 a. (Hdl s m, HdlType a, Num a, KnownDom d1, KnownDom d2)
+    => Enabled s d1 a          -- ^ producer in the source domain
+    -> m ( s d1 Bool           -- ^ ready: the source may issue a new word
+         , Enabled s d2 a )     -- ^ the word re-emitted in the destination domain
+syncEnabled (Enabled en d) = do
+    (ready, dout, v) <- syncWord d en
+    pure (ready, Enabled v dout)
