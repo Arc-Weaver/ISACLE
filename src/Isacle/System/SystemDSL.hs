@@ -58,6 +58,10 @@ module Isacle.System.SystemDSL
     , externEntity
     , Clock(..)
     , Reset(..)
+    , ClockPort
+    , ResetPort
+    , clockPort
+    , resetPort
       -- | Wishbone slave/master port bundles (re-exported from "Isacle.System.Wishbone").
     , WbSlaveIn(..)
     , WbSlaveOut(..)

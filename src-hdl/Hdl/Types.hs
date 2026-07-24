@@ -43,6 +43,10 @@ module Hdl.Types
     , dataPort
     , Clock(..)
     , Reset(..)
+    , ClockPort
+    , ResetPort
+    , clockPort
+    , resetPort
       -- * Generic derivation support (satisfy derived-instance constraints)
     , PortLayout(..)
       -- * Generic HdlType derivation (records → packed value, Width = Σ fields)
@@ -524,6 +528,23 @@ instance KnownDom dom => Named (Reset dom) where
     portSpecs _   = [ (dataPort "rst" 1 (domId (Proxy @dom))) { portKind = PortReset } ]
     toWireIds _   = pure []
     fromWireIds _ = Reset
+
+-- | A named clock port: @'ClockPort' \"clock_signal\" Clk10MHz@ is a clock port
+-- named @clock_signal@ bound to domain @Clk10MHz@ — the standalone form for when
+-- a clock is not already a self-naming record field.  Its value is 'clockPort'.
+type ClockPort (name :: Symbol) dom = Port name (Clock dom)
+
+-- | A named reset port; the reset analogue of 'ClockPort'.  Value: 'resetPort'.
+type ResetPort (name :: Symbol) dom = Port name (Reset dom)
+
+-- | The value of a 'ClockPort' \/ 'Port' @name@ @('Clock' dom)@ field (the port's
+-- name and domain are carried in its type).
+clockPort :: Port name (Clock dom)
+clockPort = Port Clock
+
+-- | The value of a 'ResetPort' \/ 'Port' @name@ @('Reset' dom)@ field.
+resetPort :: Port name (Reset dom)
+resetPort = Port Reset
 
 -- (The concrete @instance Named (Sig dom a)@ lives in "Hdl.Sig".)
 
