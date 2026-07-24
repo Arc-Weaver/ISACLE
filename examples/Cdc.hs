@@ -17,10 +17,11 @@ import System.Directory (createDirectoryIfMissing)
 
 import Hdl.Net
 import Hdl.Sig (Sig, KnownDom(..))
+import Hdl.Prim (Unsigned)
 import Hdl.Types (Named)
 import Hdl.Entity (elaborateTop)
 import Hdl.Emit.Vhdl (emitVhdlDesignFiles)
-import Hdl.Cdc (syncFF, pulseSync)
+import Hdl.Cdc (syncFF, pulseSync, syncWord)
 
 data Fast
 instance KnownDom Fast where domId _ = DomId "clk_fast" 100000000 Rising ActiveHigh "rst_fast"
@@ -30,18 +31,25 @@ instance KnownDom Slow where domId _ = DomId "clk_slow" 25000000  Rising ActiveH
 data CdcIn = CdcIn
     { lvl_in   :: Sig Fast Bool
     , pulse_in :: Sig Fast Bool
+    , word_in  :: Sig Fast (Unsigned 8)
+    , word_en  :: Sig Fast Bool
     } deriving (Generic, Named)
 
 data CdcOut = CdcOut
-    { lvl_out   :: Sig Slow Bool
-    , pulse_out :: Sig Slow Bool
+    { lvl_out    :: Sig Slow Bool
+    , pulse_out  :: Sig Slow Bool
+    , word_out   :: Sig Slow (Unsigned 8)
+    , word_valid :: Sig Slow Bool
+    , word_ready :: Sig Fast Bool
     } deriving (Generic, Named)
 
 body :: CdcIn -> NetM (CdcOut, ())
-body CdcIn{ lvl_in = l, pulse_in = p } = do
-    lo <- syncFF l          -- Fast -> Slow level (2-FF)
-    po <- pulseSync p       -- Fast -> Slow pulse (toggle + edge)
-    pure (CdcOut { lvl_out = lo, pulse_out = po }, ())
+body CdcIn{ lvl_in = l, pulse_in = p, word_in = w, word_en = we } = do
+    lo <- syncFF l                          -- Fast -> Slow level (2-FF)
+    po <- pulseSync p                        -- Fast -> Slow pulse (toggle + edge)
+    (rdy, wo, wv) <- syncWord w we           -- Fast -> Slow word (req/ack handshake)
+    pure (CdcOut { lvl_out = lo, pulse_out = po
+                 , word_out = wo, word_valid = wv, word_ready = rdy }, ())
 
 main :: IO ()
 main = do
