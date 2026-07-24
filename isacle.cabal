@@ -66,6 +66,7 @@ library isacle-hdl
   exposed-modules:
     Hdl.Arith
     Hdl.Bits
+    Hdl.Cdc
     Hdl.Class
     Hdl.Emit.Vhdl
     Hdl.Entity
