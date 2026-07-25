@@ -132,6 +132,7 @@ library
     Isacle.Periph.Ramp
     Isacle.Periph.Timer
     Isacle.Periph.UART
+    Isacle.Periph.WaitState
     Isacle.System
     Isacle.System.Bus
     Isacle.System.BusArch
@@ -141,6 +142,7 @@ library
     Isacle.System.Rom
     Isacle.System.BusCap
     Isacle.System.BusDef
+    Isacle.System.Wishbone
     Isacle.System.Generate
     Isacle.System.HdlCircuit
     Isacle.Layout

@@ -20,6 +20,7 @@ import GHC.Generics (Generic)
 
 import Hdl.Net
 import Hdl.Sig
+import Hdl.Reduce (sigFalse)
 import Hdl.Class (regEnS, ram, rom, named)
 import Hdl.Prim (Unsigned)
 import Isacle.System.Periph (PeriphOps(..), BusIface(..), PeriphDef, PeriphSpec, runPeriphDef)
@@ -46,6 +47,8 @@ hdlOps = PeriphOps
     , sigAddrLt   = \addr lim -> addr .<. fromIntegral lim
     , sigZero     = fromInteger 0
     , sigAnd      = (.&&.)
+    , sigOrB      = (.||.)
+    , sigFalseB   = sigFalse
     , sigMux      = mux
     , sigHint     = named
     , sigReinterp = sigReinterpret
@@ -56,7 +59,7 @@ hdlOps = PeriphOps
 -- the 'PeriphSpec' is kept) and by the legacy standalone @*Unit@ wrappers.  The
 -- real hardware pass instead runs 'runPeriphDef' in the ambient 'NetM'.
 runPeriphNet :: PeriphOps (Sig dom) NetM dat -> BusIface (Sig dom) dat
-             -> PeriphDef p (Sig dom) NetM dat a -> (a, Sig dom dat, PeriphSpec)
+             -> PeriphDef p (Sig dom) NetM dat a -> (a, Sig dom dat, Sig dom Bool, PeriphSpec)
 runPeriphNet ops bus def = let (r, _, _) = runNetM (runPeriphDef ops bus def) in r
 
 -- ---------------------------------------------------------------------------

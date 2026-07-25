@@ -105,10 +105,9 @@ instance (HdlType a, Num a) => Num (Sig dom a) where
 
 instance (HdlType a, KnownDom dom) => Named (Sig dom a) where
     portCount _ = 1
-    portSpecs _ = [PortSpec
-        { portName  = "sig"
-        , portWidth = fromIntegral (natVal (Proxy :: Proxy (Width a)))
-        , portDom   = domId (Proxy @dom) }]
+    portSpecs _ = [ dataPort "sig"
+                        (fromIntegral (natVal (Proxy :: Proxy (Width a))))
+                        (domId (Proxy @dom)) ]
     toWireIds sig     = (:[]) <$> materialize sig
     fromWireIds [w]   = SWire w
     fromWireIds _     = error "HdlPorts (Sig): fromWireIds: wrong wire count"

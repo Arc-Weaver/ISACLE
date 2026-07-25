@@ -14,11 +14,13 @@ module Isacle.System.BusArch
     ( -- * Architectures
       BusArch(..)
     , SimpleBus(..)
+    , Wishbone(..)
     , BurstBus(..)
       -- * The protocol-agnostic transaction signals
     , MasterReq(..)
     , SlaveResp(..)
     , BusChild
+    , inWindow
     ) where
 
 import Prelude
@@ -108,6 +110,35 @@ inWindow addr base size =
 -- | The bus data width, read off the master's write-data signal's type.
 dataWidth :: forall s dom addr dat. HdlType dat => MasterReq s dom addr dat -> Int
 dataWidth _ = fromIntegral (natVal (Proxy @(Width dat)))
+
+-- ---------------------------------------------------------------------------
+-- Wishbone — synchronous bus with wait states (stalling)
+-- ---------------------------------------------------------------------------
+
+-- | A Wishbone-style memory-mapped bus: same combinational address decode and
+-- read mux as 'SimpleBus', but wait-state capable — a selected child may hold the
+-- transaction by asserting its 'srStall', which this interconnect propagates to
+-- the master (whose held request repeats until the stall clears).  @'Cap'
+-- 'Wishbone' = ''Stalling'@, so a stalling child (or sub-bus) can only be reached
+-- through a stalling-capable master.
+data Wishbone = Wishbone
+
+instance BusArch Wishbone where
+    type Cap Wishbone = 'Stalling
+    busArch = Wishbone
+    synthBus _ master children =
+        ( SlaveResp { srRData = readData, srStall = stallData }
+        , map childReq children )
+      where
+        selOf (base, size, _) = inWindow (mqAddr master) base size
+        childReq c = master { mqReq = mqReq master .&&. selOf c }
+        -- read data: the selected child's response, else zero
+        readData = foldr (\c acc -> mux (selOf c) (srRData (respOf c)) acc)
+                         (sigLitW 0 (dataWidth master)) children
+        -- stall: the selected child's stall (an unselected child never stalls the bus)
+        stallData = foldr (\c acc -> mux (selOf c) (srStall (respOf c)) acc)
+                          (sigLitW 0 1) children
+        respOf (_, _, resp) = resp
 
 -- ---------------------------------------------------------------------------
 -- BurstBus — burst-capable system bus (interconnect not yet implemented)

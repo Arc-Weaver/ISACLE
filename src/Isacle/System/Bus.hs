@@ -25,7 +25,7 @@ import Data.Kind (Type)
 import Hdl.Sig (Sig, HdlType, KnownDom)
 import Hdl.Net   (NetM)
 import Hdl.Class (connectSig)
-import Isacle.System.BusArch (BusArch, SimpleBus, MasterReq(..), SlaveResp(..))
+import Isacle.System.BusArch (BusArch, SimpleBus, Wishbone, MasterReq(..), SlaveResp(..))
 
 -- | A bus = a peripheral handle.  It presents one face: a root request it
 -- consumes (@busReq@, forward-declared placeholders the driving master fills in)
@@ -52,9 +52,27 @@ class BusArch proto => BusMaster proto where
 -- it is just connecting the master's request straight into the node's root
 -- placeholders and handing back the combinational response.
 instance BusMaster SimpleBus where
-    driveBus bus req = do
-        connectSig (mqReq   (busReq bus)) (mqReq   req)
-        connectSig (mqWe    (busReq bus)) (mqWe    req)
-        connectSig (mqAddr  (busReq bus)) (mqAddr  req)
-        connectSig (mqWData (busReq bus)) (mqWData req)
-        pure (busResp bus)
+    driveBus = connectRootReq
+
+-- | 'Wishbone': synchronous with wait states.  Wiring the master is the same
+-- request connection as 'SimpleBus'; the difference is that the node's aggregated
+-- 'busResp' carries a real 'srStall' (from a stalling child), which the master
+-- (e.g. the CPU's @stall@ input) uses to hold its held request until it clears.
+instance BusMaster Wishbone where
+    driveBus = connectRootReq
+
+-- | Connect a master's single-channel request into a node's root request
+-- placeholders and hand back the node's aggregated response.  Shared by the
+-- combinational protocols whose master logic is just "wire it straight through"
+-- (the protocol difference lives in 'srStall', carried by 'busResp').
+connectRootReq
+    :: (KnownDom dom, HdlType addr, HdlType dat)
+    => Bus proto dom addr dat
+    -> MasterReq Sig dom addr dat
+    -> NetM (SlaveResp Sig dom dat)
+connectRootReq bus req = do
+    connectSig (mqReq   (busReq bus)) (mqReq   req)
+    connectSig (mqWe    (busReq bus)) (mqWe    req)
+    connectSig (mqAddr  (busReq bus)) (mqAddr  req)
+    connectSig (mqWData (busReq bus)) (mqWData req)
+    pure (busResp bus)
